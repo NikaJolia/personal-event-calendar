@@ -1,0 +1,360 @@
+// ==========================================
+// 1. DATABASE SCHEMA & CONFIGURATION (MySQL)
+// ==========================================
+/*
+Execute the following SQL commands in MySQL Workbench to set up your database and secure access control.
+
+CREATE DATABASE IF NOT EXISTS event_calendar;
+USE event_calendar;
+
+CREATE TABLE IF NOT EXISTS users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(50) UNIQUE NOT NULL,
+    password VARCHAR(255) NOT NULL -- In production, ensure this is hashed!
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT,
+    name VARCHAR(100) NOT NULL,
+    event_date DATE NOT NULL,
+    event_time TIME NOT NULL,
+    description TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+-- Access Control: Create a dedicated app user instead of using root
+CREATE USER 'calendar_app'@'localhost' IDENTIFIED BY 'SecurePassword123!';
+GRANT SELECT, INSERT, UPDATE, DELETE ON event_calendar.* TO 'calendar_app'@'localhost';
+FLUSH PRIVILEGES;
+*/
+
+import mysql from 'mysql2/promise';
+
+// Database connection pool setup
+const pool = mysql.createPool({
+  host: process.env.DB_HOST || 'localhost',
+  user: process.env.DB_USER || 'calendar_app',
+  password: process.env.DB_PASSWORD || 'SecurePassword123!',
+  database: process.env.DB_NAME || 'event_calendar',
+  waitForConnections: true,
+  connectionLimit: 10,
+  queueLimit: 0,
+});
+
+// ==========================================
+// 2. SERVER-SIDE API HANDLERS (Next.js)
+// ==========================================
+
+// Mock Authentication Hook / Helper for Single File Context
+// In production, use NextAuth.js or iron-session
+async function getAuthenticatedUser(req) {
+  const authHeader = req.headers.get('Authorization');
+  if (!authHeader) return null;
+  
+  // Expecting basic structural match for demo purposes: "Bearer username"
+  const username = authHeader.split(' ')[1];
+  if (!username) return null;
+
+  const [rows] = await pool.execute('SELECT id, username FROM users WHERE username = ?', [username]);
+  return rows[0] || null;
+}
+
+// Unified API Handler mapping requests based on methods and actions
+export async function POST(request) {
+  try {
+    const body = await request.json();
+    const { action } = body;
+
+    // Route: Auth Sign In / Sign Up
+    if (action === 'auth') {
+      const { username, password } = body;
+      
+      // Check if user exists
+      let [users] = await pool.execute('SELECT * FROM users WHERE username = ?', [username]);
+      
+      if (users.length === 0) {
+        // Register new user (Simple demo mapping - use bcrypt/argon2 for hashing in production!)
+        await pool.execute('INSERT INTO users (username, password) VALUES (?, ?)', [username, password]);
+        [users] = await pool.execute('SELECT * FROM users WHERE username = ?', [username]);
+      } else if (users[0].password !== password) {
+        return new Response(JSON.stringify({ error: 'Invalid credentials' }), { status: 401 });
+      }
+
+      return new Response(JSON.stringify({ user: { id: users[0].id, username: users[0].username } }), { status: 200 });
+    }
+
+    // Secure Data Access: Check authentication for event actions
+    const user = await getAuthenticatedUser(request);
+    if (!user) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+
+    // Route: Create Event
+    if (action === 'createEvent') {
+      const { name, date, time, description } = body;
+      if (!name || !date || !time) {
+        return new Response(JSON.stringify({ error: 'Missing required fields' }), { status: 400 });
+      }
+
+      const [result] = await pool.execute(
+        'INSERT INTO events (user_id, name, event_date, event_time, description) VALUES (?, ?, ?, ?, ?)',
+        [user.id, name, date, time, description || '']
+      );
+      return new Response(JSON.stringify({ success: true, eventId: result.insertId }), { status: 201 });
+    }
+
+    // Route: Delete Event
+    if (action === 'deleteEvent') {
+      const { eventId } = body;
+      // Ensure users can only delete their own events (Access Control)
+      await pool.execute('DELETE FROM events WHERE id = ? AND user_id = ?', [eventId, user.id]);
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+
+  } catch (error) {
+    console.error('Database Error:', error);
+    return new Response(JSON.stringify({ error: 'Internal Server Error' }), { status: 500 });
+  }
+}
+
+export async function GET(request) {
+  try {
+    const user = await getAuthenticatedUser(request);
+    if (!user) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+
+    // Access Control: Fetch ONLY events belonging to the authenticated user
+    const [events] = await pool.execute(
+      'SELECT id, name, DATE_FORMAT(event_date, "%Y-%m-%d") as date, event_time as time, description FROM events WHERE user_id = ? ORDER BY event_date, event_time',
+      [user.id]
+    );
+
+    return new Response(JSON.stringify({ events }), { status: 200 });
+  } catch (error) {
+    console.error('Database Fetch Error:', error);
+    return new Response(JSON.stringify({ error: 'Internal Server Error' }), { status: 500 });
+  }
+}
+
+// Next.js SSG Config: Pre-renders application shells statically for optimal speed
+export const revalidate = 3600; // Revalidate the skeleton structural layout hourly
+
+// ==========================================
+// 3. CLIENT-SIDE UI COMPONENTS (React)
+// ==========================================
+'use client';
+
+import React, { useState, useEffect } from 'react';
+
+export default function EventCalendarApp() {
+  const [user, setUser] = useState(null);
+  const [usernameInput, setUsernameInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  
+  const [events, setEvents] = useState([]);
+  const [form, setForm] = useState({ name: '', date: '', time: '', description: '' });
+  const [error, setError] = useState('');
+
+  // Fetch events when user logs in
+  useEffect(() => {
+    if (user) {
+      fetchEvents();
+    }
+  }, [user]);
+
+  const fetchEvents = async () => {
+    try {
+      const res = await fetch('/api/events', { // Maps to this file's endpoint base
+        method: 'GET',
+        headers: { 'Authorization': `Bearer ${user.username}` }
+      });
+      const data = await res.json();
+      if (data.events) setEvents(data.events);
+    } catch (err) {
+      setError('Failed to load events.');
+    }
+  };
+
+  const handleAuth = async (e) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const res = await fetch('/api/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'auth', username: usernameInput, password: passwordInput })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setUser(data.user);
+      } else {
+        setError(data.error || 'Authentication failed');
+      }
+    } catch (err) {
+      setError('Connection error.');
+    }
+  };
+
+  const handleCreateEvent = async (e) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const res = await fetch('/api/events', {
+        method: 'POST',
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${user.username}`
+        },
+        body: JSON.stringify({ action: 'createEvent', ...form })
+      });
+      if (res.ok) {
+        setForm({ name: '', date: '', time: '', description: '' });
+        fetchEvents();
+      } else {
+        const data = await res.json();
+        setError(data.error || 'Failed to create event');
+      }
+    } catch (err) {
+      setError('Failed to save event.');
+    }
+  };
+
+  const handleDeleteEvent = async (id) => {
+    try {
+      await fetch('/api/events', {
+        method: 'POST',
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${user.username}`
+        },
+        body: JSON.stringify({ action: 'deleteEvent', eventId: id })
+      });
+      fetchEvents();
+    } catch (err) {
+      setError('Could not delete event.');
+    }
+  };
+
+  // View 1: Auth Screen
+  if (!user) {
+    return (
+      <div style={styles.container}>
+        <div style={styles.card}>
+          <h2>Personal Event Calendar Login</h2>
+          <p style={{ fontSize: '14px', color: '#666' }}>Enter details to log in or automatically create an account.</p>
+          {error && <div style={styles.error}>{error}</div>}
+          <form onSubmit={handleAuth} style={styles.form}>
+            <input 
+              type="text" 
+              placeholder="Username" 
+              value={usernameInput} 
+              onChange={(e) => setUsernameInput(e.target.value)} 
+              style={styles.input} 
+              required 
+            />
+            <input 
+              type="password" 
+              placeholder="Password" 
+              value={passwordInput} 
+              onChange={(e) => setPasswordInput(e.target.value)} 
+              style={styles.input} 
+              required 
+            />
+            <button type="submit" style={styles.button}>Login / Register</button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // View 2: Dashboard/Calendar Screen
+  return (
+    <div style={styles.dashboardContainer}>
+      <header style={styles.header}>
+        <h1>📅 Hello, {user.username}</h1>
+        <button onClick={() => setUser(null)} style={styles.logoutBtn}>Logout</button>
+      </header>
+
+      {error && <div style={styles.error}>{error}</div>}
+
+      <div style={styles.grid}>
+        {/* Event Creation Form */}
+        <div style={styles.card}>
+          <h3>Create New Event</h3>
+          <form onSubmit={handleCreateEvent} style={styles.form}>
+            <input 
+              type="text" 
+              placeholder="Event Name" 
+              value={form.name} 
+              onChange={(e) => setForm({...form, name: e.target.value})} 
+              style={styles.input} 
+              required 
+            />
+            <div style={styles.row}>
+              <input 
+                type="date" 
+                value={form.date} 
+                onChange={(e) => setForm({...form, date: e.target.value})} 
+                style={styles.input} 
+                required 
+              />
+              <input 
+                type="time" 
+                value={form.time} 
+                onChange={(e) => setForm({...form, time: e.target.value})} 
+                style={styles.input} 
+                required 
+              />
+            </div>
+            <textarea 
+              placeholder="Event Description" 
+              value={form.description} 
+              onChange={(e) => setForm({...form, description: e.target.value})} 
+              style={{...styles.input, height: '80px', resize: 'none'}} 
+            />
+            <button type="submit" style={styles.button}>Add Event</button>
+          </form>
+        </div>
+
+        {/* Event List Display */}
+        <div style={styles.card}>
+          <h3>Your Scheduled Events</h3>
+          {events.length === 0 ? (
+            <p style={{ color: '#888' }}>No events found. Start planning your week!</p>
+          ) : (
+            <div style={styles.eventList}>
+              {events.map((ev) => (
+                <div key={ev.id} style={styles.eventItem}>
+                  <div>
+                    <h4 style={{ margin: '0 0 5px 0' }}>{ev.name}</h4>
+                    <small style={{ color: '#0070f3', fontWeight: 'bold' }}>
+                      {ev.date} at {ev.time.substring(0, 5)}
+                    </small>
+                    <p style={{ margin: '5px 0 0 0', fontSize: '14px', color: '#555' }}>{ev.description}</p>
+                  </div>
+                  <button onClick={() => handleDeleteEvent(ev.id)} style={styles.deleteBtn}>Delete</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Minimal CSS-in-JS style configurations
+const styles = {
+  container: { display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh', backgroundColor: '#f5f7fb', fontFamily: 'sans-serif' },
+  dashboardContainer: { padding: '40px', maxWidth: '1200px', margin: '0 auto', fontFamily: 'sans-serif' },
+  header: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '2px solid #eaeaea', paddingBottom: '20px', marginBottom: '30px' },
+  card: { backgroundColor: '#fff', padding: '24px', borderRadius: '8px', boxShadow: '0 4px 12px rgba(0,0,0,0.05)', height: 'fit-content' },
+  form: { display: 'flex', flexDirection: 'column', gap: '15px', marginTop: '15px' },
+  row: { display: 'flex', gap: '10px' },
+  input: { width: '100%', padding: '10px', borderRadius: '5px', border: '1px solid #ccc', boxSizing: 'border-box' },
+  button: { padding: '12px', backgroundColor: '#0070f3', color: '#fff', border: 'none', borderRadius: '5px', cursor: 'pointer', fontWeight: 'bold' },
+  logoutBtn: { padding: '8px 16px', backgroundColor: '#ff4d4f', color: '#fff', border: 'none', borderRadius: '5px', cursor: 'pointer' },
+  deleteBtn: { padding: '6px 12px', backgroundColor: '#fff', color: '#ff4d4f', border: '1px solid #ff4d4f', borderRadius: '4px', cursor: 'pointer' },
+  grid: { display: 'grid', gridTemplateColumns: '1fr 1.5fr', gap: '30px' },
+  eventList: { display: 'flex', flexDirection: 'column', gap: '15px', marginTop: '15px' },
+  eventItem: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '15px', border: '1px solid #eaeaea', borderRadius: '6px', backgroundColor: '#fafafa' },
+  error: { color: 'white', backgroundColor: '#ff4d4f', padding: '10px', borderRadius: '5px', marginBottom: '15px', fontSize: '14px' }
+};
